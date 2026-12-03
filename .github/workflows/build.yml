@@ -46,8 +46,8 @@ jobs:
             exit 0
           fi
 
-          # 获取上一次 nightly release 中记录的 commit hash
-          PREV_COMMIT="$(gh release view nightly --repo "$GITHUB_REPOSITORY" --json body -q .body | sed -n 's/^- \*\*Commit:\*\* \[\(.*\)\].*/\1/p')"
+          # 获取上一次 nightly release 中记录的 commit hash（首次构建无 release 时容错）
+          PREV_COMMIT="$(gh release view nightly --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null | sed -n 's/^- \*\*Commit:\*\* \[\(.*\)\].*/\1/p' || true)"
           tee -a "$GITHUB_OUTPUT" <<< "prev_commit=$PREV_COMMIT"
 
   build-angle:
@@ -60,7 +60,6 @@ jobs:
       matrix:
         include:
           - arch: arm64
-          - arch: x64
 
     outputs:
       version: ${{ steps.package.outputs.version }}
@@ -142,6 +141,19 @@ jobs:
           EOF
 
           gclient sync --no-history
+
+      - name: Apply custom patches
+        run: |
+          if [ -d "${{ github.workspace }}/patches" ]; then
+            cd "$ANGLE_ROOT"
+            for p in "${{ github.workspace }}/patches/"*.patch; do
+              [ -f "$p" ] || continue
+              echo "Applying patch: $p"
+              git apply --check "$p"
+              git apply "$p"
+            done
+            git --no-pager diff --stat
+          fi
 
       - name: Generate GN build files
         run: |
