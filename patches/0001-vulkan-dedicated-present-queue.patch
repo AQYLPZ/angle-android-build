@@ -1,0 +1,108 @@
+--- a/src/libANGLE/renderer/vulkan/CommandQueue.h
++++ b/src/libANGLE/renderer/vulkan/CommandQueue.h
+@@ -530,6 +530,9 @@
+     CommandPoolAccess mCommandPoolAccess;
+ 
+     // Warning: Mutexes must be locked in the order as declared below.
++    // Protect multi-thread access to mPresentQueue independently from mQueueSubmitMutex to avoid
++    // AB-BA deadlocks with Android SurfaceTexture callbacks during vkQueuePresentKHR.
++    mutable angle::SimpleMutex mPresentQueueMutex;
+     // Protect multi-thread access to mInFlightCommands.push/back and ensure ordering of submission.
+     mutable angle::SimpleMutex mQueueSubmitMutex;
+     // Protect multi-thread access to mInFlightCommands.pop/front and
+@@ -558,6 +561,8 @@
+ 
+     // QueueMap
+     DeviceQueueMap mQueueMap;
++    // Dedicated queue for vkQueuePresentKHR when the queue family exposes >= 2 queues.
++    VkQueue mPresentQueue;
+ 
+     CommandQueuePerfCounters mPerfCounters;
+ };
+--- a/src/libANGLE/renderer/vulkan/CommandQueue.cpp
++++ b/src/libANGLE/renderer/vulkan/CommandQueue.cpp
+@@ -605,6 +605,7 @@
+     : mInFlightCommands(kInFlightCommandsLimit),
+       mFinishedCommandBatches(kMaxFinishedCommandsLimit),
+       mNumAllCommands(0),
++      mPresentQueue(VK_NULL_HANDLE),
+       mPerfCounters{}
+ {}
+ 
+@@ -612,9 +613,16 @@
+ 
+ void CommandQueue::destroy(ErrorContext *context)
+ {
++    std::lock_guard<angle::SimpleMutex> presentQueueLock(mPresentQueueMutex);
+     std::lock_guard<angle::SimpleMutex> queueSubmitLock(mQueueSubmitMutex);
+     std::lock_guard<angle::SimpleMutex> cmdCompleteLock(mCmdCompleteMutex);
+     std::lock_guard<angle::SimpleMutex> cmdReleaseLock(mCmdReleaseMutex);
++
++    if (mPresentQueue != VK_NULL_HANDLE)
++    {
++        VK_CALL(vkQueueWaitIdle, mPresentQueue);
++        mPresentQueue = VK_NULL_HANDLE;
++    }
+ 
+     mQueueMap.destroy();
+ 
+@@ -635,6 +643,7 @@
+                                  bool enableProtectedContent,
+                                  uint32_t queueCount)
+ {
++    std::lock_guard<angle::SimpleMutex> presentQueueLock(mPresentQueueMutex);
+     std::lock_guard<angle::SimpleMutex> queueSubmitLock(mQueueSubmitMutex);
+     std::lock_guard<angle::SimpleMutex> cmdCompleteLock(mCmdCompleteMutex);
+     std::lock_guard<angle::SimpleMutex> cmdReleaseLock(mCmdReleaseMutex);
+@@ -643,8 +652,20 @@
+     mLastSubmittedSerials.fill(kZeroSerial);
+     mLastCompletedSerials.fill(kZeroSerial);
+ 
++    // Reserve the last queue for vkQueuePresentKHR when >= 2 queues are available so presentation
++    // never holds mQueueSubmitMutex across Android SurfaceTexture callbacks.
++    uint32_t submitQueueCount = queueCount;
++    mPresentQueue             = VK_NULL_HANDLE;
++    if (queueCount > 1)
++    {
++        submitQueueCount = queueCount - 1;
++        GetDeviceQueue(context->getDevice(), enableProtectedContent,
++                       queueFamily.getQueueFamilyIndex(), submitQueueCount, &mPresentQueue);
++    }
++
+     // Assign before initializing the command pools in order to get the queue family index.
+-    mQueueMap.initialize(context->getDevice(), queueFamily, enableProtectedContent, 0, queueCount);
++    mQueueMap.initialize(context->getDevice(), queueFamily, enableProtectedContent, 0,
++                         submitQueueCount);
+     ANGLE_TRY(mCommandPoolAccess.initCommandPool(context, ProtectionType::Unprotected,
+                                                  mQueueMap.getQueueFamilyIndex()));
+ 
+@@ -661,11 +682,16 @@
+     ANGLE_TRACE_EVENT0("gpu.angle", "CommandQueue::handleDeviceLost");
+     VkDevice device = renderer->getDevice();
+     // Hold all locks while clean up mInFlightCommands.
++    std::lock_guard<angle::SimpleMutex> presentQueueLock(mPresentQueueMutex);
+     std::lock_guard<angle::SimpleMutex> queueSubmitLock(mQueueSubmitMutex);
+     std::lock_guard<angle::SimpleMutex> cmdCompleteLock(mCmdCompleteMutex);
+     std::lock_guard<angle::SimpleMutex> cmdReleaseLock(mCmdReleaseMutex);
+ 
+     // Work around a driver bug where resource clean up would cause a crash without vkQueueWaitIdle.
++    if (mPresentQueue != VK_NULL_HANDLE)
++    {
++        VK_CALL(vkQueueWaitIdle, mPresentQueue);
++    }
+     mQueueMap.waitAllQueuesIdle();
+ 
+     while (!mInFlightCommands.empty())
+@@ -1039,6 +1065,12 @@
+ VkResult CommandQueue::queuePresent(egl::ContextPriority contextPriority,
+                                     const VkPresentInfoKHR &presentInfo)
+ {
++    if (mPresentQueue != VK_NULL_HANDLE)
++    {
++        std::lock_guard<angle::SimpleMutex> lock(mPresentQueueMutex);
++        return VK_CALL(vkQueuePresentKHR, mPresentQueue, &presentInfo);
++    }
++
+     std::lock_guard<angle::SimpleMutex> lock(mQueueSubmitMutex);
+     VkQueue queue = getQueue(contextPriority);
+     return VK_CALL(vkQueuePresentKHR, queue, &presentInfo);
